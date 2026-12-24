@@ -1,10 +1,10 @@
 import asyncio
 import json
 from collections import UserDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pytest_mock import MockerFixture
@@ -1243,3 +1243,124 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_vector_insert_with_duplicate_texts(
+    fake_embeddings: CharacterEmbeddings, use_async: bool
+) -> None:
+    store = InMemoryStore(
+        index={
+            "dims": fake_embeddings.dims,
+            "embed": fake_embeddings,
+            "fields": ["title", "body"],
+        }
+    )
+    ops = [
+        PutOp(("test",), "a", {"title": "same", "body": "same"}),
+        PutOp(("test",), "b", {"title": "same", "body": "zzz"}),
+        PutOp(("test",), "c", {"title": "qqq", "body": "qqq"}),
+    ]
+    if use_async:
+        await store.abatch(ops)
+    else:
+        store.batch(ops)
+
+    results = store.search(("test",), query="same")
+    assert {item.key for item in results[:2]} == {"a", "b"}
+    assert results[0].score == results[1].score == pytest.approx(1.0)
+    assert results[2].key == "c"
+    assert results[2].score is not None and results[2].score < 0.9
+
+
+def test_vector_insert_rejects_wrong_embedding_count() -> None:
+    store = InMemoryStore(index={"dims": 1, "embed": lambda texts: [[1.0]]})
+    with pytest.raises(ValueError, match="Number of embeddings"):
+        store.batch(
+            [PutOp(("test",), "a", {"t": "x"}), PutOp(("test",), "b", {"t": "y"})]
+        )
+    assert store.get(("test",), "a") is None
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "value, index, expect_scored",
+    [
+        pytest.param({"tags": ["zzz"]}, False, False, id="index-disabled"),
+        pytest.param({"other": "zzz"}, None, False, id="field-removed"),
+        pytest.param({"tags": ["zzz"]}, None, True, id="fewer-texts"),
+    ],
+)
+async def test_overwrite_drops_vectors_of_old_value(
+    fake_embeddings: CharacterEmbeddings,
+    use_async: bool,
+    value: dict[str, Any],
+    index: Literal[False] | None,
+    expect_scored: bool,
+) -> None:
+    store = InMemoryStore(
+        index={
+            "dims": fake_embeddings.dims,
+            "embed": fake_embeddings,
+            "fields": ["tags[*]"],
+        }
+    )
+    store.put(("test",), "a", {"tags": ["aaa", "bbb"]})
+    if use_async:
+        await store.aput(("test",), "a", value, index=index)
+    else:
+        store.put(("test",), "a", value, index=index)
+
+    [item] = store.search(("test",), query="aaa")
+    assert item.value == value
+    if expect_scored:
+        assert item.score is not None and item.score < 0.9
+    else:
+        assert item.score is None
+
+
+def test_failed_embedding_keeps_old_item_and_vectors() -> None:
+    fail = False
+
+    def embed(texts: Sequence[str]) -> list[list[float]]:
+        if fail:
+            raise RuntimeError("embedding failed")
+        return [[1.0] for _ in texts]
+
+    store = InMemoryStore(index={"dims": 1, "embed": embed})
+    store.put(("test",), "a", {"t": "old"})
+    fail = True
+    with pytest.raises(RuntimeError, match="embedding failed"):
+        store.put(("test",), "a", {"t": "new"})
+    fail = False
+
+    [item] = store.search(("test",), query="old")
+    assert item.value == {"t": "old"}
+    assert item.score == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("indexed", [0, 3, 7])
+@pytest.mark.parametrize("limit", [1, 2, 5])
+def test_vector_search_pagination_with_unindexed_items(
+    fake_embeddings: CharacterEmbeddings, indexed: int, limit: int
+) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings}
+    )
+    total = 7
+    for i in range(total):
+        store.put(
+            ("test",),
+            f"key{i}",
+            {"text": "a" * (i + 1)},
+            index=None if i < indexed else False,
+        )
+
+    full = store.search(("test",), query="a", limit=total)
+    assert len({item.key for item in full}) == total
+    paged = [
+        item
+        for offset in range(0, total + limit, limit)
+        for item in store.search(("test",), query="a", limit=limit, offset=offset)
+    ]
+    assert [item.key for item in paged] == [item.key for item in full]

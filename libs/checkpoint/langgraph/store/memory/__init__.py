@@ -212,9 +212,10 @@ class InMemoryStore(BaseStore):
             self._batch_search(search_ops, queryinmem_store, results)
 
         to_embed = self._extract_texts(put_ops)
+        embeddings: list[list[float]] = []
         if to_embed and self.index_config and self.embeddings:
             embeddings = self.embeddings.embed_documents(list(to_embed))
-            self._insertinmem_store(to_embed, embeddings)
+        self._insertinmem_store(put_ops, to_embed, embeddings)
         self._apply_put_ops(put_ops)
         return results
 
@@ -227,9 +228,10 @@ class InMemoryStore(BaseStore):
             self._batch_search(search_ops, queryinmem_store, results)
 
         to_embed = self._extract_texts(put_ops)
+        embeddings: list[list[float]] = []
         if to_embed and self.index_config and self.embeddings:
             embeddings = await self.embeddings.aembed_documents(list(to_embed))
-            self._insertinmem_store(to_embed, embeddings)
+        self._insertinmem_store(put_ops, to_embed, embeddings)
         self._apply_put_ops(put_ops)
         return results
 
@@ -353,10 +355,11 @@ class InMemoryStore(BaseStore):
                     kept.append((score, item))
                 if scoreless and len(kept) < op.limit:
                     # Corner case: if we request more items than what we have embedded,
-                    # fill the rest with non-scored items
-                    kept.extend(
-                        (None, item) for item in scoreless[: op.limit - len(kept)]
-                    )
+                    # fill the rest with non-scored items. They rank after all scored
+                    # items, which have already used up len(seen) of the offset.
+                    start = max(op.offset - len(seen), 0)
+                    stop = start + op.limit - len(kept)
+                    kept.extend((None, item) for item in scoreless[start:stop])
 
                 results[i] = [
                     SearchItem(
@@ -414,7 +417,6 @@ class InMemoryStore(BaseStore):
         for (namespace, key), op in put_ops.items():
             if op.value is None:
                 self._data[namespace].pop(key, None)
-                self._vectors[namespace].pop(key, None)
             else:
                 self._data[namespace][key] = Item(
                     value=dict(op.value),
@@ -454,17 +456,23 @@ class InMemoryStore(BaseStore):
 
     def _insertinmem_store(
         self,
+        put_ops: dict[tuple[tuple[str, ...], str], PutOp],
         to_embed: dict[str, list[tuple[tuple[str, ...], str, str]]],
         embeddings: list[list[float]],
     ) -> None:
-        indices = [index for indices in to_embed.values() for index in indices]
-        if len(indices) != len(embeddings):
+        # Each distinct text is embedded once, however many indices share it.
+        if len(to_embed) != len(embeddings):
             raise ValueError(
                 f"Number of embeddings ({len(embeddings)}) does not"
-                f" match number of indices ({len(indices)})"
+                f" match number of texts ({len(to_embed)})"
             )
-        for embedding, (ns, key, path) in zip(embeddings, indices, strict=False):
-            self._vectors[ns][key][path] = embedding
+        # A put replaces the whole item, so vectors of the old value must not survive.
+        for ns, key in put_ops:
+            if ns in self._vectors:
+                self._vectors[ns].pop(key, None)
+        for embedding, indices in zip(embeddings, to_embed.values(), strict=True):
+            for ns, key, path in indices:
+                self._vectors[ns][key][path] = embedding
 
     def _handle_list_namespaces(self, op: ListNamespacesOp) -> list[tuple[str, ...]]:
         all_namespaces = list(
