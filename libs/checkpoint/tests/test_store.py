@@ -1243,3 +1243,40 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_vector_insert_with_duplicate_texts(
+    fake_embeddings: CharacterEmbeddings, use_async: bool
+) -> None:
+    store = InMemoryStore(
+        index={
+            "dims": fake_embeddings.dims,
+            "embed": fake_embeddings,
+            "fields": ["title", "body"],
+        }
+    )
+    ops = [
+        PutOp(("test",), "a", {"title": "same", "body": "same"}),
+        PutOp(("test",), "b", {"title": "same", "body": "zzz"}),
+        PutOp(("test",), "c", {"title": "qqq", "body": "qqq"}),
+    ]
+    if use_async:
+        await store.abatch(ops)
+    else:
+        store.batch(ops)
+
+    results = store.search(("test",), query="same")
+    assert {item.key for item in results[:2]} == {"a", "b"}
+    assert results[0].score == results[1].score == pytest.approx(1.0)
+    assert results[2].key == "c"
+    assert results[2].score is not None and results[2].score < 0.9
+
+
+def test_vector_insert_rejects_wrong_embedding_count() -> None:
+    store = InMemoryStore(index={"dims": 1, "embed": lambda texts: [[1.0]]})
+    with pytest.raises(ValueError, match="Number of embeddings"):
+        store.batch(
+            [PutOp(("test",), "a", {"t": "x"}), PutOp(("test",), "b", {"t": "y"})]
+        )
+    assert store.get(("test",), "a") is None
