@@ -353,10 +353,11 @@ class InMemoryStore(BaseStore):
                     kept.append((score, item))
                 if scoreless and len(kept) < op.limit:
                     # Corner case: if we request more items than what we have embedded,
-                    # fill the rest with non-scored items
-                    kept.extend(
-                        (None, item) for item in scoreless[: op.limit - len(kept)]
-                    )
+                    # fill the rest with non-scored items. They rank after all scored
+                    # items, which have already used up len(seen) of the offset.
+                    start = max(op.offset - len(seen), 0)
+                    stop = start + op.limit - len(kept)
+                    kept.extend((None, item) for item in scoreless[start:stop])
 
                 results[i] = [
                     SearchItem(

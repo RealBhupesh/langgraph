@@ -1243,3 +1243,30 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+@pytest.mark.parametrize("indexed", [0, 3, 7])
+@pytest.mark.parametrize("limit", [1, 2, 5])
+def test_vector_search_pagination_with_unindexed_items(
+    fake_embeddings: CharacterEmbeddings, indexed: int, limit: int
+) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings}
+    )
+    total = 7
+    for i in range(total):
+        store.put(
+            ("test",),
+            f"key{i}",
+            {"text": "a" * (i + 1)},
+            index=None if i < indexed else False,
+        )
+
+    full = store.search(("test",), query="a", limit=total)
+    assert len({item.key for item in full}) == total
+    paged = [
+        item
+        for offset in range(0, total + limit, limit)
+        for item in store.search(("test",), query="a", limit=limit, offset=offset)
+    ]
+    assert [item.key for item in paged] == [item.key for item in full]
