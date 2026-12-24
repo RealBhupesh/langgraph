@@ -1,10 +1,10 @@
 import asyncio
 import json
 from collections import UserDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pytest_mock import MockerFixture
@@ -1243,3 +1243,60 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "value, index, expect_scored",
+    [
+        pytest.param({"tags": ["zzz"]}, False, False, id="index-disabled"),
+        pytest.param({"other": "zzz"}, None, False, id="field-removed"),
+        pytest.param({"tags": ["zzz"]}, None, True, id="fewer-texts"),
+    ],
+)
+async def test_overwrite_drops_vectors_of_old_value(
+    fake_embeddings: CharacterEmbeddings,
+    use_async: bool,
+    value: dict[str, Any],
+    index: Literal[False] | None,
+    expect_scored: bool,
+) -> None:
+    store = InMemoryStore(
+        index={
+            "dims": fake_embeddings.dims,
+            "embed": fake_embeddings,
+            "fields": ["tags[*]"],
+        }
+    )
+    store.put(("test",), "a", {"tags": ["aaa", "bbb"]})
+    if use_async:
+        await store.aput(("test",), "a", value, index=index)
+    else:
+        store.put(("test",), "a", value, index=index)
+
+    [item] = store.search(("test",), query="aaa")
+    assert item.value == value
+    if expect_scored:
+        assert item.score is not None and item.score < 0.9
+    else:
+        assert item.score is None
+
+
+def test_failed_embedding_keeps_old_item_and_vectors() -> None:
+    fail = False
+
+    def embed(texts: Sequence[str]) -> list[list[float]]:
+        if fail:
+            raise RuntimeError("embedding failed")
+        return [[1.0] for _ in texts]
+
+    store = InMemoryStore(index={"dims": 1, "embed": embed})
+    store.put(("test",), "a", {"t": "old"})
+    fail = True
+    with pytest.raises(RuntimeError, match="embedding failed"):
+        store.put(("test",), "a", {"t": "new"})
+    fail = False
+
+    [item] = store.search(("test",), query="old")
+    assert item.value == {"t": "old"}
+    assert item.score == pytest.approx(1.0)
