@@ -212,9 +212,10 @@ class InMemoryStore(BaseStore):
             self._batch_search(search_ops, queryinmem_store, results)
 
         to_embed = self._extract_texts(put_ops)
+        embeddings: list[list[float]] = []
         if to_embed and self.index_config and self.embeddings:
             embeddings = self.embeddings.embed_documents(list(to_embed))
-            self._insertinmem_store(to_embed, embeddings)
+        self._insertinmem_store(put_ops, to_embed, embeddings)
         self._apply_put_ops(put_ops)
         return results
 
@@ -227,9 +228,10 @@ class InMemoryStore(BaseStore):
             self._batch_search(search_ops, queryinmem_store, results)
 
         to_embed = self._extract_texts(put_ops)
+        embeddings: list[list[float]] = []
         if to_embed and self.index_config and self.embeddings:
             embeddings = await self.embeddings.aembed_documents(list(to_embed))
-            self._insertinmem_store(to_embed, embeddings)
+        self._insertinmem_store(put_ops, to_embed, embeddings)
         self._apply_put_ops(put_ops)
         return results
 
@@ -414,7 +416,6 @@ class InMemoryStore(BaseStore):
         for (namespace, key), op in put_ops.items():
             if op.value is None:
                 self._data[namespace].pop(key, None)
-                self._vectors[namespace].pop(key, None)
             else:
                 self._data[namespace][key] = Item(
                     value=dict(op.value),
@@ -454,6 +455,7 @@ class InMemoryStore(BaseStore):
 
     def _insertinmem_store(
         self,
+        put_ops: dict[tuple[tuple[str, ...], str], PutOp],
         to_embed: dict[str, list[tuple[tuple[str, ...], str, str]]],
         embeddings: list[list[float]],
     ) -> None:
@@ -463,6 +465,10 @@ class InMemoryStore(BaseStore):
                 f"Number of embeddings ({len(embeddings)}) does not"
                 f" match number of texts ({len(to_embed)})"
             )
+        # A put replaces the whole item, so vectors of the old value must not survive.
+        for ns, key in put_ops:
+            if ns in self._vectors:
+                self._vectors[ns].pop(key, None)
         for embedding, indices in zip(embeddings, to_embed.values(), strict=True):
             for ns, key, path in indices:
                 self._vectors[ns][key][path] = embedding
